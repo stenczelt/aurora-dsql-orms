@@ -80,7 +80,7 @@ def create_dsql_engine(
         if pq.version() >= 170000:
             conn_params["sslnegotiation"] = "direct"
 
-        def psycopg_creator():
+        def psycopg_creator() -> Any:
             return dsql_connector.DSQLConnection.connect(**conn_params)
 
         creator = psycopg_creator
@@ -92,7 +92,7 @@ def create_dsql_engine(
         if psycopg2.extensions.libpq_version() >= 170000:
             conn_params["sslnegotiation"] = "direct"
 
-        def psycopg2_creator():
+        def psycopg2_creator() -> Any:
             return dsql_connector.connect(**conn_params)
 
         creator = psycopg2_creator

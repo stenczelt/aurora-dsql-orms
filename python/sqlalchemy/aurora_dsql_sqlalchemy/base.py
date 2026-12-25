@@ -2,14 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from functools import lru_cache
+from typing import Any
 
-from sqlalchemy import BIGINT, Integer, bindparam, select, sql
+from sqlalchemy import BIGINT, Column, Integer, Select, bindparam, select, sql
 from sqlalchemy.dialects.postgresql import pg_catalog
 from sqlalchemy.dialects.postgresql.base import PGDDLCompiler, PGDialect, PGTypeCompiler
 from sqlalchemy.dialects.postgresql.types import OID, REGCLASS
+from sqlalchemy.engine.interfaces import DBAPICursor, ExecutionContext
+from sqlalchemy.engine.reflection import ObjectKind, ObjectScope
 from sqlalchemy.exc import CompileError
 from sqlalchemy.schema import (
+    AddConstraint,
     CheckConstraint,
+    CreateIndex,
+    CreateSequence,
     ForeignKeyConstraint,
     Sequence,
 )
@@ -21,7 +27,9 @@ class AuroraDSQLDDLCompiler(PGDDLCompiler):
     dialect: "AuroraDSQLDialect"
     DEFAULT_SEQUENCE_CACHE_SIZE = 65536
 
-    def visit_create_sequence(self, create, **kw):
+    def visit_create_sequence(  # type: ignore[override]
+        self, create: CreateSequence, **kw: Any
+    ) -> str:
         """
         Override to add CACHE parameter required by DSQL
         and convert INTEGER to BIGINT.
@@ -32,13 +40,13 @@ class AuroraDSQLDDLCompiler(PGDDLCompiler):
         if sequence.data_type is not None and isinstance(sequence.data_type, Integer):
             sequence.data_type = BIGINT()
 
-        text = super().visit_create_sequence(create, **kw)
+        text: str = super().visit_create_sequence(create, **kw)
         # Add CACHE if not already present
         if "CACHE" not in text.upper():
             text += f" CACHE {self.DEFAULT_SEQUENCE_CACHE_SIZE}"
         return text
 
-    def get_column_specification(self, column, **kw):
+    def get_column_specification(self, column: Column[Any], **kw: Any) -> str:
         """Override to use IDENTITY instead of SERIAL for autoincrement columns"""
         # Check if column has an explicit sequence
         has_sequence = (
@@ -49,7 +57,7 @@ class AuroraDSQLDDLCompiler(PGDDLCompiler):
 
         if has_sequence:
             # Build column spec with sequence default
-            colspec = self.preparer.format_column(column)
+            colspec: str = self.preparer.format_column(column)
             colspec += " " + self.type_compiler.process(
                 column.type, type_expression=column
             )
@@ -95,9 +103,12 @@ class AuroraDSQLDDLCompiler(PGDDLCompiler):
 
             return colspec
         else:
-            return super().get_column_specification(column, **kw)
+            default_spec: str = super().get_column_specification(column, **kw)
+            return default_spec
 
-    def visit_foreign_key_constraint(self, constraint, **kw):
+    def visit_foreign_key_constraint(
+        self, constraint: ForeignKeyConstraint, **kw: Any
+    ) -> str:
         if constraint.match and constraint.match.upper() not in {"FULL", "SIMPLE"}:
             raise CompileError(
                 f"PostgreSQL does not implement MATCH {constraint.match}; "
@@ -105,15 +116,19 @@ class AuroraDSQLDDLCompiler(PGDDLCompiler):
                 "Use MATCH SIMPLE or MATCH FULL."
             )
 
-        return super().visit_foreign_key_constraint(constraint, **kw)
+        text: str = super().visit_foreign_key_constraint(constraint, **kw)
+        return text
 
-    def visit_create_index(self, create, **kw):
+    def visit_create_index(  # type: ignore[override]
+        self, create: CreateIndex, **kw: Any
+    ) -> str:
         """
         modified from https://github.com/sqlalchemy/sqlalchemy/blob/rel_2_0_41/lib/sqlalchemy/dialects/postgresql/base.py
         """
         preparer = self.preparer
         index = create.element
         self._verify_index_table(index)
+        assert index.table is not None
         text = "CREATE "
         if index.unique:
             text += "UNIQUE "
@@ -130,22 +145,21 @@ class AuroraDSQLDDLCompiler(PGDDLCompiler):
         table_name = preparer.format_table(index.table)
         text += f"{index_name} ON {table_name} "
 
-        text += "({})".format(
-            ", ".join(
-                [
-                    self.sql_compiler.process(
-                        (
-                            expr.self_group()
-                            if not isinstance(expr, expression.ColumnClause)
-                            else expr
-                        ),
-                        include_table=False,
-                        literal_binds=True,
-                    )
-                    for expr in index.expressions
-                ]
+        expressions = []
+        for expr in index.expressions:
+            assert not isinstance(expr, str)
+            expressions.append(
+                self.sql_compiler.process(
+                    (
+                        expr.self_group()
+                        if not isinstance(expr, expression.ColumnClause)
+                        else expr
+                    ),
+                    include_table=False,
+                    literal_binds=True,
+                )
             )
-        )
+        text += "({})".format(", ".join(expressions))
 
         includeclause = index.dialect_options[self.dialect.name]["include"]
         if includeclause:
@@ -167,13 +181,13 @@ class AuroraDSQLDDLCompiler(PGDDLCompiler):
 
         return text
 
-    def visit_add_constraint(self, create, **kw):
+    def visit_add_constraint(self, create: AddConstraint, **kw: Any) -> str:
         """
         DSQL requires CHECK and FOREIGN KEY constraints added to an existing
         table to be marked NOT VALID. Existing rows are validated separately
         with ALTER TABLE ASYNC ... VALIDATE CONSTRAINT.
         """
-        text = super().visit_add_constraint(create, **kw)
+        text: str = super().visit_add_constraint(create, **kw)
         if (
             isinstance(create.element, (CheckConstraint, ForeignKeyConstraint))
             and not create.element.dialect_options["postgresql"]["not_valid"]
@@ -201,28 +215,45 @@ class AuroraDSQLDialect(PGDialect):
 
     _supports_create_index_async = True
 
-    def do_execute(self, cursor, statement, parameters, context=None):
+    def do_execute(
+        self,
+        cursor: DBAPICursor,
+        statement: str,
+        parameters: Any,
+        context: ExecutionContext | None = None,
+    ) -> None:
         """
         Execute statement and commit immediately if DDL
         since DSQL doesn't support multiple DDL in one transaction
         """
         cursor.execute(statement, parameters)
         # Commit after each DDL statement
-        if context and context.isddl:
+        if getattr(context, "isddl", False):
             cursor.connection.commit()
 
-    def do_execute_no_params(self, cursor, statement, context=None):
+    def do_execute_no_params(
+        self,
+        cursor: DBAPICursor,
+        statement: str,
+        context: ExecutionContext | None = None,
+    ) -> None:
         """
         Execute statement and commit immediately if DDL
         since DSQL doesn't support multiple DDL in one transaction
         """
         cursor.execute(statement)
         # Commit after each DDL statement
-        if context and context.isddl:
+        if getattr(context, "isddl", False):
             cursor.connection.commit()
 
     @lru_cache  # noqa: B019 - cache is bounded by the dialect's fixed query shapes
-    def _columns_query(self, schema, has_filter_names, scope, kind):
+    def _columns_query(
+        self,
+        schema: str | None,
+        has_filter_names: bool,
+        scope: ObjectScope,
+        kind: ObjectKind,
+    ) -> Select[Any]:
         """
         modified from https://github.com/sqlalchemy/sqlalchemy/blob/rel_2_0_41/lib/sqlalchemy/dialects/postgresql/base.py
         """
@@ -304,7 +335,7 @@ class AuroraDSQLDialect(PGDialect):
             .label("default")
         )
         relkinds = self._kind_to_relkinds(kind)
-        query = (
+        query: Select[Any] = (
             select(
                 pg_catalog.pg_attribute.c.attname.label("name"),
                 pg_catalog.format_type(
