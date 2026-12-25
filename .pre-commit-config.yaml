@@ -14,6 +14,12 @@ repos:
         language: system
         files: ^python/sqlalchemy/.*\.py$
         pass_filenames: false
+      - id: mypy-sqlalchemy
+        name: mypy (sqlalchemy)
+        entry: uv run --directory python/sqlalchemy mypy
+        language: system
+        files: ^python/sqlalchemy/(aurora_dsql_sqlalchemy/.*\.py|pyproject\.toml)$
+        pass_filenames: false
       - id: pyright-sqlalchemy
         name: pyright (sqlalchemy)
         entry: uv run --project python/sqlalchemy pyright --project python/sqlalchemy
